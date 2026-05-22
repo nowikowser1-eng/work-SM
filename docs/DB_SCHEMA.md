@@ -1,0 +1,6 @@
+# Схема БД (SQLite)
+- user(id, username, password_hash, role)
+- companysettings(id, реквизиты компании)
+- templateversion(id, contract_type, file_path, version, created_at)
+- clientcard(id, created_by, source_file, raw_text, data_json, confirmed, created_at)
+- contract(id, client_card_id, created_by, contract_type, contract_number, contract_date, status, generated_path, template_version_id, created_at)
