@@ -1,0 +1,463 @@
+name: Collect Aqara images from Yandex
+
+on:
+  push:
+    branches:
+      - automation/aqara-yandex-images-20260901
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check requests beautifulsoup4 pillow imagehash pillow-avif-plugin
+
+      - name: Search Yandex Images, validate, convert, and package
+        run: |
+          cat > /tmp/collect_aqara_images.py <<'PY'
+          from __future__ import annotations
+
+          import csv
+          import hashlib
+          import html
+          import io
+          import json
+          import random
+          import re
+          import shutil
+          import sys
+          import time
+          import urllib.parse
+          import zipfile
+          from dataclasses import dataclass, asdict
+          from pathlib import Path
+          from typing import Any
+
+          import imagehash
+          import pillow_avif
+          import requests
+          from bs4 import BeautifulSoup
+          from PIL import Image, ImageFile, ImageOps
+
+          ImageFile.LOAD_TRUNCATED_IMAGES = True
+          random.seed(20260901)
+
+          ROOT = Path("Aqara_Product_Images_Yandex")
+          DELIVERY = Path("deliverable")
+          MAX_BYTES = 1_000_000
+          TARGET_BYTES = 960_000
+          MIN_SIDE = 280
+          MIN_AREA = 140_000
+          MAX_LONG_SIDE = 2000
+
+          PRODUCTS = [
+              ("SSM-U02", '"SSM-U02" Aqara Single Switch Module T1 No Neutral'),
+              ("SSM-U01", '"SSM-U01" Aqara Single Switch Module T1 With Neutral'),
+              ("KD-R01D_wh", '"KD-R01D" Aqara Dimmer Switch H2 EU white белый'),
+              ("WP-P01D", '"WP-P01D" Aqara Wall Outlet H2 EU'),
+              ("QBKG38LM", '"QBKG38LM" Aqara wall switch'),
+              ("QBKG39LM", '"QBKG39LM" Aqara wall switch'),
+              ("QBKG40LM", '"QBKG40LM" Aqara wall switch'),
+              ("QBKG41LM", '"QBKG41LM" Aqara wall switch'),
+              ("WS-EUK01", '"WS-EUK01" Aqara H1 EU wall switch'),
+              ("WS-EUK02", '"WS-EUK02" Aqara H1 EU wall switch'),
+              ("WS-EUK03", '"WS-EUK03" Aqara H1 EU wall switch'),
+              ("WS-EUK04", '"WS-EUK04" Aqara H1 EU wall switch'),
+              ("ZNQBKG44LM wh", '"ZNQBKG44LM" Aqara Z1 Pro triple rocker white белый'),
+              ("ZNQBKG45LM gr", '"ZNQBKG45LM" Aqara Z1 Pro four rocker grey gray серый'),
+              ("WS-EUK02bl", '"WS-EUK02" Aqara H1 EU black чёрный'),
+              ("WS-EUK03bl", '"WS-EUK03" Aqara H1 EU black чёрный'),
+              ("WS-EUK04bl", '"WS-EUK04" Aqara H1 EU black чёрный'),
+              ("WS-K07D", '"WS-K07D" Aqara Light Switch H2 EU 2 Buttons 1 Channel'),
+              ("WS-K08D", '"WS-K08D" Aqara Light Switch H2 EU 4 Buttons 2 Channels'),
+              ("DCM-K01", '"DCM-K01" Aqara Dual Relay Module T2'),
+          ]
+
+          UAS = [
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
+          ]
+          BAD = ("logo", "favicon", "sprite", "icon", "placeholder", "noimage", "no-image", "spacer", "pixel", "banner", "avatar")
+
+          @dataclass
+          class Candidate:
+              original: str
+              thumbnail: str
+              source_page: str
+              title: str
+              query: str
+              rank: int
+
+          @dataclass
+          class Saved:
+              sku: str
+              file: str
+              query: str
+              search_engine: str
+              source_page: str
+              original_url: str
+              downloaded_url: str
+              used_yandex_thumbnail: bool
+              width: int
+              height: int
+              bytes: int
+              sha256: str
+              phash: str
+
+          def session() -> requests.Session:
+              s = requests.Session()
+              s.headers.update({
+                  "User-Agent": random.choice(UAS),
+                  "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.7,en;q=0.6",
+                  "Accept-Encoding": "gzip, deflate",
+                  "Cache-Control": "no-cache",
+                  "Pragma": "no-cache",
+              })
+              return s
+
+          def clean_url(value: Any) -> str:
+              if not isinstance(value, str):
+                  return ""
+              value = html.unescape(value).strip().replace("\\/", "/")
+              if value.startswith("//"):
+                  value = "https:" + value
+              return value
+
+          def walk(obj: Any):
+              if isinstance(obj, dict):
+                  yield obj
+                  for v in obj.values():
+                      yield from walk(v)
+              elif isinstance(obj, list):
+                  for v in obj:
+                      yield from walk(v)
+
+          def candidate_from_dict(d: dict[str, Any], query: str, rank: int) -> Candidate | None:
+              original = clean_url(d.get("origUrl") or d.get("orig_url") or d.get("originalUrl") or d.get("imageUrl") or d.get("murl"))
+              thumb = d.get("thumb") if isinstance(d.get("thumb"), dict) else {}
+              thumbnail = clean_url(thumb.get("url"))
+              if not thumbnail and isinstance(d.get("preview"), list):
+                  for x in d["preview"]:
+                      if isinstance(x, dict) and x.get("url"):
+                          thumbnail = clean_url(x["url"])
+                          break
+              snippet = d.get("snippet") if isinstance(d.get("snippet"), dict) else {}
+              source = clean_url(snippet.get("url") or d.get("detail_url") or d.get("sourceUrl"))
+              title = str(snippet.get("title") or snippet.get("text") or d.get("title") or "")
+              if not original and not thumbnail:
+                  return None
+              return Candidate(original, thumbnail, source, title, query, rank)
+
+          def parse_yandex(page: str, query: str) -> list[Candidate]:
+              out: list[Candidate] = []
+              rank = 0
+              soup = BeautifulSoup(page, "html.parser")
+              for tag in soup.find_all(attrs={"data-bem": True}):
+                  try:
+                      data = json.loads(html.unescape(tag.get("data-bem", "")))
+                  except Exception:
+                      continue
+                  for d in walk(data):
+                      if any(k in d for k in ("origUrl", "orig_url", "originalUrl", "imageUrl")):
+                          c = candidate_from_dict(d, query, rank)
+                          if c:
+                              out.append(c)
+                              rank += 1
+              for tag in soup.find_all(attrs={"data-state": True}):
+                  try:
+                      data = json.loads(html.unescape(tag.get("data-state", "")))
+                  except Exception:
+                      continue
+                  for d in walk(data):
+                      if any(k in d for k in ("origUrl", "orig_url", "originalUrl", "imageUrl")):
+                          c = candidate_from_dict(d, query, rank)
+                          if c:
+                              out.append(c)
+                              rank += 1
+              decoded = html.unescape(page)
+              for pattern in (r'"origUrl"\s*:\s*"((?:\\.|[^"\\])+)"', r'"orig_url"\s*:\s*"((?:\\.|[^"\\])+)"'):
+                  for m in re.finditer(pattern, decoded):
+                      raw = m.group(1)
+                      try:
+                          raw = json.loads('"' + raw + '"')
+                      except Exception:
+                          pass
+                      out.append(Candidate(clean_url(raw), "", "", "", query, rank))
+                      rank += 1
+              seen: set[str] = set()
+              unique: list[Candidate] = []
+              for c in out:
+                  key = c.original or c.thumbnail
+                  if not key or key in seen:
+                      continue
+                  seen.add(key)
+                  unique.append(c)
+              return unique
+
+          def search_yandex(s: requests.Session, sku: str, base_query: str) -> tuple[list[Candidate], list[dict[str, Any]]]:
+              base_sku = sku.split()[0].replace("_wh", "").replace("bl", "")
+              queries = [base_query, f'"{base_sku}" Aqara фото', f'"{base_sku}" Aqara product image']
+              endpoints = [
+                  "https://yandex.ru/images/search",
+                  "https://yandex.com/images/search",
+                  "https://yandex.kz/images/search",
+              ]
+              all_items: list[Candidate] = []
+              log: list[dict[str, Any]] = []
+              for q_index, query in enumerate(queries):
+                  for endpoint in endpoints:
+                      for page_no in (0, 1):
+                          try:
+                              r = s.get(endpoint, params={"text": query, "p": page_no, "rpt": "imageview", "from": "tabbar"}, timeout=30)
+                              captcha = "smartcaptcha" in r.text.lower() or "showcaptcha" in r.url.lower()
+                              parsed = [] if captcha else parse_yandex(r.text, query)
+                              log.append({"query": query, "endpoint": endpoint, "page": page_no, "status": r.status_code, "bytes": len(r.content), "captcha": captcha, "candidates": len(parsed)})
+                              all_items.extend(parsed)
+                          except Exception as e:
+                              log.append({"query": query, "endpoint": endpoint, "page": page_no, "error": repr(e)})
+                          time.sleep(0.55 + random.random() * 0.35)
+                      if len(all_items) >= 90:
+                          break
+                  if len(all_items) >= 120:
+                      break
+              seen: set[str] = set()
+              unique: list[Candidate] = []
+              for c in all_items:
+                  key = c.original or c.thumbnail
+                  if not key or key in seen:
+                      continue
+                  seen.add(key)
+                  unique.append(c)
+              def score(c: Candidate) -> tuple[int, int]:
+                  text = (c.original + " " + c.source_page + " " + c.title).lower()
+                  norm = re.sub(r"[^a-z0-9]", "", base_sku.lower())
+                  compact = re.sub(r"[^a-z0-9]", "", text)
+                  points = 0
+                  if norm and norm in compact:
+                      points += 100
+                  if "aqara" in text:
+                      points += 30
+                  if c.original:
+                      points += 12
+                  if c.thumbnail:
+                      points += 3
+                  if any(x in text for x in BAD):
+                      points -= 80
+                  if sku.endswith("bl") and any(x in text for x in ("black", "черн", "schwarz", "noir")):
+                      points += 25
+                  if sku.endswith("gr") and any(x in text for x in ("grey", "gray", "сер", "grau")):
+                      points += 25
+                  if sku.endswith("wh") or sku.endswith("_wh"):
+                      if any(x in text for x in ("white", "бел", "weiss", "weiß", "blanc")):
+                          points += 20
+                  return (-points, c.rank)
+              unique.sort(key=score)
+              return unique, log
+
+          def download_image(s: requests.Session, c: Candidate) -> tuple[bytes, str, bool] | None:
+              urls: list[tuple[str, bool]] = []
+              if c.original:
+                  urls.append((c.original, False))
+              if c.thumbnail and c.thumbnail != c.original:
+                  urls.append((c.thumbnail, True))
+              for url, is_thumb in urls:
+                  if any(x in url.lower() for x in BAD):
+                      continue
+                  try:
+                      r = s.get(url, headers={"Referer": "https://yandex.ru/images/"}, timeout=30, allow_redirects=True)
+                      ctype = r.headers.get("content-type", "").lower()
+                      if r.status_code != 200 or len(r.content) < 7_000:
+                          continue
+                      if "image" not in ctype and not r.content.startswith((b"\xff\xd8", b"\x89PNG", b"RIFF", b"GIF8")):
+                          continue
+                      return r.content, r.url, is_thumb
+                  except Exception:
+                      continue
+              return None
+
+          def open_image(data: bytes) -> Image.Image | None:
+              try:
+                  im = Image.open(io.BytesIO(data))
+                  im.load()
+                  im = ImageOps.exif_transpose(im)
+                  if im.width < MIN_SIDE or im.height < MIN_SIDE or im.width * im.height < MIN_AREA:
+                      return None
+                  if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                      rgba = im.convert("RGBA")
+                      bg = Image.new("RGBA", rgba.size, "white")
+                      bg.alpha_composite(rgba)
+                      im = bg.convert("RGB")
+                  else:
+                      im = im.convert("RGB")
+                  if max(im.size) > MAX_LONG_SIDE:
+                      ratio = MAX_LONG_SIDE / max(im.size)
+                      im = im.resize((max(1, round(im.width * ratio)), max(1, round(im.height * ratio))), Image.Resampling.LANCZOS)
+                  return im
+              except Exception:
+                  return None
+
+          def jpeg_bytes(im: Image.Image) -> bytes:
+              work = im.copy()
+              while True:
+                  for quality in (92, 88, 84, 80, 76, 72, 68, 62, 56, 50, 44, 38):
+                      buf = io.BytesIO()
+                      work.save(buf, format="JPEG", quality=quality, optimize=True, progressive=True, subsampling=0 if quality >= 84 else 2)
+                      if len(buf.getvalue()) <= TARGET_BYTES:
+                          return buf.getvalue()
+                  if max(work.size) <= 640:
+                      return buf.getvalue()
+                  work = work.resize((round(work.width * 0.82), round(work.height * 0.82)), Image.Resampling.LANCZOS)
+
+          def contact_sheet(saved: list[Saved]) -> None:
+              thumbs: list[tuple[str, Image.Image]] = []
+              for row in saved:
+                  p = ROOT / row.file
+                  im = Image.open(p).convert("RGB")
+                  im.thumbnail((260, 220), Image.Resampling.LANCZOS)
+                  canvas = Image.new("RGB", (280, 270), "white")
+                  canvas.paste(im, ((280 - im.width) // 2, 8 + (220 - im.height) // 2))
+                  from PIL import ImageDraw
+                  d = ImageDraw.Draw(canvas)
+                  d.text((8, 235), row.file, fill="black")
+                  thumbs.append((row.file, canvas))
+              cols = 4
+              rows = (len(thumbs) + cols - 1) // cols
+              sheet = Image.new("RGB", (cols * 280, rows * 270), "white")
+              for i, (_, im) in enumerate(thumbs):
+                  sheet.paste(im, ((i % cols) * 280, (i // cols) * 270))
+              sheet.save(ROOT / "_contact_sheet.jpg", "JPEG", quality=88, optimize=True)
+
+          def main() -> int:
+              shutil.rmtree(ROOT, ignore_errors=True)
+              shutil.rmtree(DELIVERY, ignore_errors=True)
+              ROOT.mkdir(parents=True)
+              DELIVERY.mkdir(parents=True)
+              saved: list[Saved] = []
+              search_log: dict[str, Any] = {}
+              errors: list[str] = []
+              global_hashes: set[str] = set()
+              global_phashes: list[imagehash.ImageHash] = []
+              s = session()
+
+              for index, (sku, query) in enumerate(PRODUCTS, 1):
+                  print(f"[{index:02d}/{len(PRODUCTS)}] {sku}", flush=True)
+                  folder = ROOT / sku
+                  folder.mkdir(parents=True, exist_ok=True)
+                  candidates, log = search_yandex(s, sku, query)
+                  search_log[sku] = {"query": query, "search_requests": log, "candidate_count": len(candidates)}
+                  selected: list[imagehash.ImageHash] = []
+                  attempts = 0
+                  for c in candidates:
+                      if len(selected) == 2:
+                          break
+                      attempts += 1
+                      got = download_image(s, c)
+                      if not got:
+                          continue
+                      raw, downloaded_url, used_thumb = got
+                      im = open_image(raw)
+                      if im is None:
+                          continue
+                      out = jpeg_bytes(im)
+                      if len(out) >= MAX_BYTES:
+                          continue
+                      sha = hashlib.sha256(out).hexdigest()
+                      ph = imagehash.phash(Image.open(io.BytesIO(out)))
+                      if sha in global_hashes:
+                          continue
+                      if any(ph - old <= 1 for old in global_phashes):
+                          continue
+                      if any(ph - old <= 5 for old in selected):
+                          continue
+                      number = len(selected) + 1
+                      filename = f"{sku}_{number}.jpg"
+                      path = folder / filename
+                      path.write_bytes(out)
+                      with Image.open(path) as check:
+                          w, h = check.size
+                          check.verify()
+                      rel = str(path.relative_to(ROOT))
+                      row = Saved(sku, rel, c.query, "Yandex Images", c.source_page, c.original, downloaded_url, used_thumb, w, h, len(out), sha, str(ph))
+                      saved.append(row)
+                      selected.append(ph)
+                      global_hashes.add(sha)
+                      global_phashes.append(ph)
+                      print(f"  saved {filename}: {len(out)} bytes, {w}x{h}, thumb={used_thumb}", flush=True)
+                  search_log[sku]["attempts"] = attempts
+                  search_log[sku]["saved"] = len(selected)
+                  if len(selected) != 2:
+                      errors.append(f"{sku}: saved {len(selected)} of 2 images after {attempts} candidates")
+
+              with (ROOT / "_sources.csv").open("w", newline="", encoding="utf-8-sig") as f:
+                  fieldnames = list(asdict(saved[0]).keys()) if saved else ["sku", "file"]
+                  writer = csv.DictWriter(f, fieldnames=fieldnames)
+                  writer.writeheader()
+                  for row in saved:
+                      writer.writerow(asdict(row))
+
+              validation: list[str] = []
+              for sku, _ in PRODUCTS:
+                  folder = ROOT / sku
+                  expected = {f"{sku}_1.jpg", f"{sku}_2.jpg"}
+                  actual = {p.name for p in folder.glob("*.jpg")}
+                  if actual != expected:
+                      validation.append(f"{sku}: expected {sorted(expected)}, got {sorted(actual)}")
+              for row in saved:
+                  p = ROOT / row.file
+                  if p.stat().st_size >= MAX_BYTES:
+                      validation.append(f"{row.file}: {p.stat().st_size} bytes")
+              if len({r.sha256 for r in saved}) != len(saved):
+                  validation.append("Exact duplicate output files detected")
+              errors.extend(validation)
+
+              if saved:
+                  contact_sheet(saved)
+              report = {
+                  "requested_skus": len(PRODUCTS),
+                  "requested_images": len(PRODUCTS) * 2,
+                  "saved_images": len(saved),
+                  "all_searches_yandex": all(r.search_engine == "Yandex Images" for r in saved),
+                  "all_jpeg_under_1mb": all(r.bytes < MAX_BYTES for r in saved),
+                  "exact_output_duplicates": len(saved) - len({r.sha256 for r in saved}),
+                  "errors": errors,
+                  "search": search_log,
+                  "files": [asdict(x) for x in saved],
+              }
+              (ROOT / "_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+              (ROOT / "_validation_errors.txt").write_text("\n".join(errors) if errors else "OK\n", encoding="utf-8")
+
+              zip_path = DELIVERY / f"{ROOT.name}.zip"
+              with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=7) as z:
+                  for p in sorted(ROOT.rglob("*")):
+                      if p.is_file():
+                          z.write(p, Path(ROOT.name) / p.relative_to(ROOT))
+              print(json.dumps({k: report[k] for k in ("requested_images", "saved_images", "all_searches_yandex", "all_jpeg_under_1mb", "exact_output_duplicates", "errors")}, ensure_ascii=False, indent=2))
+              return 0 if not errors and len(saved) == 40 else 1
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PY
+          python /tmp/collect_aqara_images.py
+
+      - name: Upload delivery and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aqara-yandex-images
+          path: |
+            deliverable
+            Aqara_Product_Images_Yandex
+          if-no-files-found: warn
+          retention-days: 7
