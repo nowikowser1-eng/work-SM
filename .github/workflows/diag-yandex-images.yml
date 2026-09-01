@@ -1,0 +1,176 @@
+name: Diagnose current Yandex Images markup
+
+on:
+  push:
+    branches:
+      - automation/yandex-diag-20260901
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install browser tools
+        run: |
+          python -m pip install --disable-pip-version-check requests beautifulsoup4 playwright
+          python -m playwright install --with-deps chromium
+      - name: Capture Yandex Images responses and rendered DOM
+        run: |
+          cat > /tmp/diag.py <<'PY'
+          import html
+          import json
+          import re
+          import time
+          import urllib.parse
+          from pathlib import Path
+
+          import requests
+          from bs4 import BeautifulSoup
+          from playwright.sync_api import sync_playwright
+
+          OUT = Path("diag")
+          OUT.mkdir(exist_ok=True)
+          query = '"SSM-U02" Aqara product image'
+          headers = {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+              "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.7,en;q=0.6",
+          }
+          needles = [
+              "origUrl", "orig_url", "originalUrl", "imageUrl", "serp-item",
+              "serp-list", "data-bem", "data-state", "avatars.mds.yandex",
+              "img_url", "thumb", "preview", "__NEXT_DATA__", "initialState",
+              "ImagesApp", "cbir", "duckduckgo", "captcha", "SmartCaptcha",
+          ]
+          stats = {"query": query, "requests": {}, "browser": {}}
+
+          s = requests.Session()
+          s.headers.update(headers)
+          for host in ["yandex.ru", "yandex.com", "yandex.kz"]:
+              url = f"https://{host}/images/search"
+              try:
+                  r = s.get(url, params={"text": query, "rpt": "imageview", "from": "tabbar"}, timeout=40)
+                  filename = host.replace(".", "_") + "_requests.html"
+                  (OUT / filename).write_bytes(r.content)
+                  text = r.text
+                  stats["requests"][host] = {
+                      "status": r.status_code,
+                      "url": r.url,
+                      "bytes": len(r.content),
+                      "content_type": r.headers.get("content-type"),
+                      "counts": {x: text.count(x) for x in needles},
+                      "script_count": text.lower().count("<script"),
+                      "img_count": text.lower().count("<img"),
+                  }
+              except Exception as e:
+                  stats["requests"][host] = {"error": repr(e)}
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"])
+              context = browser.new_context(
+                  locale="ru-RU",
+                  user_agent=headers["User-Agent"],
+                  viewport={"width": 1440, "height": 1000},
+                  extra_http_headers={"Accept-Language": headers["Accept-Language"]},
+              )
+              page = context.new_page()
+              responses = []
+              def on_response(resp):
+                  ctype = resp.headers.get("content-type", "")
+                  if any(k in resp.url.lower() for k in ["images", "serp", "search", "thumb", "avatar", "yandex"]):
+                      responses.append({"status": resp.status, "url": resp.url, "content_type": ctype})
+              page.on("response", on_response)
+
+              url = "https://yandex.ru/images/search?" + urllib.parse.urlencode({"text": query, "from": "tabbar"})
+              try:
+                  page.goto(url, wait_until="domcontentloaded", timeout=90000)
+                  page.wait_for_timeout(9000)
+                  for _ in range(4):
+                      page.mouse.wheel(0, 1300)
+                      page.wait_for_timeout(1200)
+                  rendered = page.content()
+                  (OUT / "rendered.html").write_text(rendered, encoding="utf-8")
+                  page.screenshot(path=str(OUT / "page.png"), full_page=True)
+
+                  dom = page.evaluate("""
+                  () => {
+                    const attrs = (el) => {
+                      const o = {};
+                      for (const a of el.attributes || []) o[a.name] = a.value;
+                      return o;
+                    };
+                    const imgs = Array.from(document.images).map((img, i) => ({
+                      i,
+                      attrs: attrs(img),
+                      currentSrc: img.currentSrc,
+                      naturalWidth: img.naturalWidth,
+                      naturalHeight: img.naturalHeight,
+                      parent: img.parentElement ? {tag: img.parentElement.tagName, attrs: attrs(img.parentElement)} : null,
+                      anchor: img.closest('a') ? attrs(img.closest('a')) : null,
+                    }));
+                    const anchors = Array.from(document.querySelectorAll('a')).map((a, i) => ({i, attrs: attrs(a), text: (a.innerText || '').slice(0, 250)}));
+                    const scripts = Array.from(document.scripts).map((s, i) => ({
+                      i,
+                      attrs: attrs(s),
+                      length: (s.textContent || '').length,
+                      snippet: (s.textContent || '').slice(0, 1200),
+                      hasOrigUrl: (s.textContent || '').includes('origUrl'),
+                      hasSerp: (s.textContent || '').includes('serp'),
+                    }));
+                    const classEls = Array.from(document.querySelectorAll('[class]')).filter(el => /serp|image|thumb|grid|viewer/i.test(el.className || '')).slice(0, 1000).map((el, i) => ({
+                      i,
+                      tag: el.tagName,
+                      attrs: attrs(el),
+                      text: (el.innerText || '').slice(0, 180),
+                    }));
+                    return {
+                      url: location.href,
+                      title: document.title,
+                      bodyText: (document.body?.innerText || '').slice(0, 12000),
+                      imgs,
+                      anchors,
+                      scripts,
+                      classEls,
+                    };
+                  }
+                  """)
+                  (OUT / "dom.json").write_text(json.dumps(dom, ensure_ascii=False, indent=2), encoding="utf-8")
+                  (OUT / "responses.json").write_text(json.dumps(responses, ensure_ascii=False, indent=2), encoding="utf-8")
+                  stats["browser"] = {
+                      "url": dom.get("url"), "title": dom.get("title"),
+                      "img_count": len(dom.get("imgs", [])),
+                      "anchor_count": len(dom.get("anchors", [])),
+                      "script_count": len(dom.get("scripts", [])),
+                      "class_element_count": len(dom.get("classEls", [])),
+                      "rendered_bytes": len(rendered.encode()),
+                      "counts": {x: rendered.count(x) for x in needles},
+                      "response_count": len(responses),
+                  }
+              except Exception as e:
+                  stats["browser"] = {"error": repr(e), "url": page.url}
+                  try:
+                      page.screenshot(path=str(OUT / "error.png"), full_page=True)
+                      (OUT / "error_rendered.html").write_text(page.content(), encoding="utf-8")
+                  except Exception:
+                      pass
+              browser.close()
+
+          (OUT / "stats.json").write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
+          print(json.dumps(stats, ensure_ascii=False, indent=2))
+          PY
+          python /tmp/diag.py
+      - name: Upload diagnostic bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: yandex-images-diagnostic
+          path: diag
+          if-no-files-found: error
+          retention-days: 7
