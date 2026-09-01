@@ -1,4 +1,4 @@
-name: Collect verified Aqara product photos from Yandex Images
+name: Gather WS-EUK01 candidates from Yandex Images
 
 on:
   push:
@@ -10,21 +10,21 @@ permissions:
   contents: read
 
 jobs:
-  collect:
+  gather:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install image and browser dependencies
+      - name: Install dependencies
         run: |
-          python -m pip install --disable-pip-version-check requests beautifulsoup4 playwright pillow imagehash pillow-avif-plugin
+          python -m pip install --disable-pip-version-check requests playwright pillow imagehash pillow-avif-plugin
           python -m playwright install --with-deps chromium
-      - name: Search Yandex Images, download, convert, deduplicate, and package
+      - name: Search Yandex Images and build candidate sheet
         run: |
-          cat > /tmp/collect.py <<'PY'
+          cat > /tmp/gather.py <<'PY'
           from __future__ import annotations
 
           import csv
@@ -32,12 +32,9 @@ jobs:
           import html
           import io
           import json
-          import random
           import re
-          import shutil
           import time
           import urllib.parse
-          import zipfile
           from dataclasses import asdict, dataclass
           from pathlib import Path
           from typing import Any
@@ -45,92 +42,60 @@ jobs:
           import imagehash
           import pillow_avif  # noqa: F401
           import requests
-          from PIL import Image, ImageDraw, ImageFile, ImageFont, ImageOps, ImageStat
+          from PIL import Image, ImageDraw, ImageFile, ImageFont, ImageOps
           from playwright.sync_api import BrowserContext, Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
 
           ImageFile.LOAD_TRUNCATED_IMAGES = True
-          random.seed(20260901)
-
-          ROOT = Path("Aqara_Product_Images_Yandex")
-          META = Path("metadata")
-          DELIVERY = Path("deliverable")
+          OUT = Path("ws-euk01-candidates")
+          OUT.mkdir(exist_ok=True)
           MAX_BYTES = 1_000_000
-          TARGET_BYTES = 930_000
-          MIN_SIDE = 260
-          MIN_AREA = 100_000
-          MAX_LONG_SIDE = 2000
+          TARGET_BYTES = 920_000
           UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-
-          PRODUCTS: list[dict[str, Any]] = [
-              {"sku": "SSM-U02", "code": "SSM-U02", "queries": ['"SSM-U02" Aqara Single Switch Module T1 No Neutral фото', '"SSM-U02" Aqara реле без нейтрали'], "positive": ["single switch", "no neutral", "без нейтрали", "реле"], "negative": ["SSM-U01", "DCM-K01"]},
-              {"sku": "SSM-U01", "code": "SSM-U01", "queries": ['"SSM-U01" Aqara Single Switch Module T1 With Neutral фото', '"SSM-U01" Aqara реле с нейтралью'], "positive": ["single switch", "with neutral", "с нейтралью", "реле"], "negative": ["SSM-U02", "DCM-K01"]},
-              {"sku": "KD-R01D_wh", "code": "KD-R01D", "color": "white", "queries": ['"KD-R01D" Aqara Dimmer Switch H2 EU white белый', '"KD-R01D" Aqara диммер H2 белый фото'], "positive": ["dimmer", "диммер", "бел", "white", "H2"], "negative": ["KD-R01D-G", "grey", "gray", "серый"]},
-              {"sku": "WP-P01D", "code": "WP-P01D", "color": "white", "queries": ['"WP-P01D" Aqara Wall Outlet H2 EU фото', '"WP-P01D" Aqara розетка H2 EU белая'], "positive": ["wall outlet", "розетка", "H2", "white", "бел"], "negative": ["розетка T1"]},
-              {"sku": "QBKG38LM", "code": "QBKG38LM", "queries": ['"QBKG38LM" Aqara Smart Wall Switch E1 single rocker no neutral', '"QBKG38LM" Aqara E1 одноклавишный без нейтрали'], "positive": ["E1", "single", "одноклавиш", "no neutral", "без нейтрали"], "negative": ["QBKG39LM", "QBKG40LM", "QBKG41LM"]},
-              {"sku": "QBKG39LM", "code": "QBKG39LM", "queries": ['"QBKG39LM" Aqara Smart Wall Switch E1 double rocker no neutral', '"QBKG39LM" Aqara E1 двухклавишный без нейтрали'], "positive": ["E1", "double", "двухклавиш", "no neutral", "без нейтрали"], "negative": ["QBKG38LM", "QBKG40LM", "QBKG41LM"]},
-              {"sku": "QBKG40LM", "code": "QBKG40LM", "queries": ['"QBKG40LM" Aqara Smart Wall Switch E1 single rocker with neutral', '"QBKG40LM" Aqara E1 одноклавишный с нейтралью'], "positive": ["E1", "single", "одноклавиш", "with neutral", "с нейтралью"], "negative": ["QBKG38LM", "QBKG39LM", "QBKG41LM"]},
-              {"sku": "QBKG41LM", "code": "QBKG41LM", "queries": ['"QBKG41LM" Aqara Smart Wall Switch E1 double rocker with neutral', '"QBKG41LM" Aqara E1 двухклавишный с нейтралью'], "positive": ["E1", "double", "двухклавиш", "with neutral", "с нейтралью"], "negative": ["QBKG38LM", "QBKG39LM", "QBKG40LM"]},
-              {"sku": "WS-EUK01", "code": "WS-EUK01", "color": "white", "queries": ['"WS-EUK01" Aqara H1 EU white single rocker no neutral', '"WS-EUK01" Aqara H1 белый одноклавишный без нейтрали'], "positive": ["H1", "single", "одноклавиш", "white", "бел", "no neutral", "без нейтрали"], "negative": ["WS-EUK02", "WS-EUK03", "WS-EUK04", "black", "черн", "WS-EUK01BL"]},
-              {"sku": "WS-EUK02", "code": "WS-EUK02", "color": "white", "queries": ['"WS-EUK02" Aqara H1 EU white double rocker no neutral', '"WS-EUK02" Aqara H1 белый двухклавишный без нейтрали'], "positive": ["H1", "double", "двухклавиш", "white", "бел", "no neutral", "без нейтрали"], "negative": ["WS-EUK01", "WS-EUK03", "WS-EUK04", "black", "черн", "WS-EUK02BL"]},
-              {"sku": "WS-EUK03", "code": "WS-EUK03", "color": "white", "queries": ['"WS-EUK03" Aqara H1 EU white single rocker with neutral', '"WS-EUK03" Aqara H1 белый одноклавишный с нейтралью'], "positive": ["H1", "single", "одноклавиш", "white", "бел", "with neutral", "с нейтралью"], "negative": ["WS-EUK01", "WS-EUK02", "WS-EUK04", "black", "черн", "WS-EUK03BL"]},
-              {"sku": "WS-EUK04", "code": "WS-EUK04", "color": "white", "queries": ['"WS-EUK04" Aqara H1 EU white double rocker with neutral', '"WS-EUK04" Aqara H1 белый двухклавишный с нейтралью'], "positive": ["H1", "double", "двухклавиш", "white", "бел", "with neutral", "с нейтралью"], "negative": ["WS-EUK01", "WS-EUK02", "WS-EUK03", "black", "черн", "WS-EUK04BL"]},
-              {"sku": "ZNQBKG44LM wh", "code": "ZNQBKG44LM", "color": "white", "queries": ['"ZNQBKG44LM" Aqara Z1 Pro white triple rocker', '"ZNQBKG44LM" Aqara Z1 Pro белый 3 клавиши'], "positive": ["Z1 Pro", "triple", "three", "3", "white", "бел"], "negative": ["ZNQBKG45LM", "black", "черн", "grey", "gray", "серый"]},
-              {"sku": "ZNQBKG45LM gr", "code": "ZNQBKG45LM", "color": "grey", "queries": ['"ZNQBKG45LM" Aqara Z1 Pro grey gray four rocker', '"ZNQBKG45LM" Aqara Z1 Pro серый 4 клавиши'], "positive": ["Z1 Pro", "four", "quad", "4", "grey", "gray", "сер"], "negative": ["ZNQBKG44LM", "white", "бел"]},
-              {"sku": "WS-EUK02bl", "code": "WS-EUK02BL", "base_code": "WS-EUK02", "color": "black", "queries": ['"WS-EUK02BL" Aqara H1 black double rocker no neutral', '"WS-EUK02bl" Aqara H1 черный двухклавишный без нейтрали'], "positive": ["H1", "double", "двухклавиш", "black", "черн", "no neutral", "без нейтрали"], "negative": ["WS-EUK01", "WS-EUK03", "WS-EUK04", "white", "бел"]},
-              {"sku": "WS-EUK03bl", "code": "WS-EUK03BL", "base_code": "WS-EUK03", "color": "black", "queries": ['"WS-EUK03BL" Aqara H1 black single rocker with neutral', '"WS-EUK03bl" Aqara H1 черный одноклавишный с нейтралью'], "positive": ["H1", "single", "одноклавиш", "black", "черн", "with neutral", "с нейтралью"], "negative": ["WS-EUK01", "WS-EUK02", "WS-EUK04", "white", "бел"]},
-              {"sku": "WS-EUK04bl", "code": "WS-EUK04BL", "base_code": "WS-EUK04", "color": "black", "queries": ['"WS-EUK04BL" Aqara H1 black double rocker with neutral', '"WS-EUK04bl" Aqara H1 черный двухклавишный с нейтралью'], "positive": ["H1", "double", "двухклавиш", "black", "черн", "with neutral", "с нейтралью"], "negative": ["WS-EUK01", "WS-EUK02", "WS-EUK03", "white", "бел"]},
-              {"sku": "WS-K07D", "code": "WS-K07D", "color": "white", "queries": ['"WS-K07D" Aqara Light Switch H2 EU 2 buttons 1 channel white', '"WS-K07D" Aqara H2 2 кнопки 1 канал белый'], "positive": ["H2", "2 buttons", "2 кноп", "1 channel", "1 канал", "white", "бел"], "negative": ["WS-K08D", "4 buttons", "4 кноп"]},
-              {"sku": "WS-K08D", "code": "WS-K08D", "color": "white", "queries": ['"WS-K08D" Aqara Light Switch H2 EU 4 buttons 2 channels white', '"WS-K08D" Aqara H2 4 кнопки 2 канала белый'], "positive": ["H2", "4 buttons", "4 кноп", "2 channel", "2 канал", "white", "бел"], "negative": ["WS-K07D", "2 buttons", "2 кноп"]},
-              {"sku": "DCM-K01", "code": "DCM-K01", "queries": ['"DCM-K01" Aqara Dual Relay Module T2 фото', '"DCM-K01" Aqara двухканальное реле T2'], "positive": ["Dual Relay", "двухканаль", "реле", "T2"], "negative": ["SSM-U01", "SSM-U02"]},
+          QUERIES = [
+              '"WS-EUK01" Aqara H1 EU white single rocker no neutral',
+              '"WS-EUK01" Aqara H1 белый одноклавишный без нейтрали',
+              'WS-EUK01 Aqara H1 EU фото',
+              'WS-EUK01 Aqara',
           ]
 
-          BLACK_WORDS = ("black", "черн", "qora", "schwarz", "noir", "nero")
-          WHITE_WORDS = ("white", "бел", "bily", "bíl", "weiss", "weiß", "blanc", "biały", "valge")
-          GREY_WORDS = ("grey", "gray", "сер", "grau", "graphite", "графит")
-          BAD_WORDS = ("logo", "favicon", "sprite", "placeholder", "noimage", "no-image", "manual", "инструкция", "pdf", "схема", "diagram", "banner")
-
           @dataclass
-          class Result:
+          class Candidate:
               query: str
               host: str
-              pos: int
-              result_id: str
-              alt: str
+              result_position: int
               title: str
+              alt: str
               source_page: str
-              domain: str
-              width: int
-              height: int
-              urls: list[dict[str, Any]]
-              score: int = 0
+              source_domain: str
+              url: str
+              url_kind: str
+              score: int
 
           @dataclass
           class Saved:
-              sku: str
+              candidate_number: int
               filename: str
               query: str
-              yandex_host: str
+              host: str
               result_position: int
-              result_title: str
+              title: str
+              alt: str
               source_page: str
               source_domain: str
               downloaded_url: str
               url_kind: str
+              score: int
               width: int
               height: int
               bytes: int
               sha256: str
               phash: str
               dhash: str
-              candidate_score: int
 
           def compact(value: str) -> str:
               return re.sub(r"[^0-9a-zа-яё]+", "", (value or "").lower())
 
-          def visible_text(result: Result) -> str:
-              return " ".join([result.alt, result.title, result.source_page, result.domain, " ".join(str(u.get("url", "")) for u in result.urls)]).lower()
-
-          def normalize_url(value: Any) -> str:
+          def clean_url(value: Any) -> str:
               if not isinstance(value, str):
                   return ""
               value = html.unescape(value).strip().replace("\\/", "/")
@@ -138,176 +103,130 @@ jobs:
                   value = "https:" + value
               return value
 
-          def add_url(target: list[dict[str, Any]], seen: set[str], value: Any, kind: str, area: int = 0) -> None:
-              url = normalize_url(value)
+          def parse_state(raw: str) -> dict[str, Any]:
+              errors: list[str] = []
+              for value in (raw, html.unescape(raw)):
+                  try:
+                      return json.loads(value)
+                  except Exception as exc:
+                      errors.append(repr(exc))
+              raise RuntimeError(f"Could not decode Yandex state: {errors}")
+
+          def add_url(target: list[tuple[str, str, int]], seen: set[str], value: Any, kind: str, area: int = 0) -> None:
+              url = clean_url(value)
               if not url.startswith(("http://", "https://")):
                   return
               url = urllib.parse.urlsplit(url)._replace(fragment="").geturl()
               if url in seen:
                   return
               seen.add(url)
-              target.append({"url": url, "kind": kind, "area": int(area or 0)})
+              target.append((url, kind, int(area or 0)))
 
-          def state_results(raw_state: str, query: str, host: str) -> list[Result]:
-              state = json.loads(html.unescape(raw_state))
+          def results_from_state(raw: str, query: str, host: str) -> list[Candidate]:
+              state = parse_state(raw)
               items = state.get("initialState", {}).get("serpList", {}).get("items", {})
               entities = items.get("entities", {})
               order = items.get("order", list(entities))
-              output: list[Result] = []
+              output: list[Candidate] = []
               for fallback_pos, entity_id in enumerate(order):
                   entity = entities.get(entity_id)
                   if not isinstance(entity, dict):
                       continue
                   viewer = entity.get("viewerData") if isinstance(entity.get("viewerData"), dict) else {}
                   snippet = entity.get("snippet") if isinstance(entity.get("snippet"), dict) else {}
-                  v_snippet = viewer.get("snippet") if isinstance(viewer.get("snippet"), dict) else {}
-                  source_page = normalize_url(snippet.get("url") or v_snippet.get("url") or viewer.get("detail_url"))
-                  title = str(snippet.get("title") or v_snippet.get("title") or entity.get("alt") or "")
-                  domain = str(snippet.get("originalDomain") or snippet.get("domain") or v_snippet.get("domain") or "")
-                  urls: list[dict[str, Any]] = []
+                  vsnippet = viewer.get("snippet") if isinstance(viewer.get("snippet"), dict) else {}
+                  title = str(snippet.get("title") or vsnippet.get("title") or "")
+                  alt = str(entity.get("alt") or "")
+                  source_page = clean_url(snippet.get("url") or vsnippet.get("url") or viewer.get("detail_url"))
+                  domain = str(snippet.get("originalDomain") or snippet.get("domain") or vsnippet.get("domain") or "")
+                  urls: list[tuple[str, str, int]] = []
                   seen: set[str] = set()
                   add_url(urls, seen, entity.get("origUrl"), "origUrl", int(entity.get("width") or 0) * int(entity.get("height") or 0))
-                  detail_url = str(entity.get("url") or "")
+                  detail = str(entity.get("url") or "")
                   try:
-                      parsed_detail = urllib.parse.urlparse(html.unescape(detail_url))
-                      qs = urllib.parse.parse_qs(parsed_detail.query)
+                      qs = urllib.parse.parse_qs(urllib.parse.urlparse(html.unescape(detail)).query)
                       if qs.get("img_url"):
                           add_url(urls, seen, qs["img_url"][0], "img_url")
                   except Exception:
                       pass
                   previews = viewer.get("preview") if isinstance(viewer.get("preview"), list) else []
-                  for entry in sorted(previews, key=lambda x: int(x.get("w") or 0) * int(x.get("h") or 0) if isinstance(x, dict) else 0, reverse=True):
-                      if isinstance(entry, dict):
-                          add_url(urls, seen, entry.get("url"), "preview", int(entry.get("w") or 0) * int(entry.get("h") or 0))
-                  dups = viewer.get("dups") if isinstance(viewer.get("dups"), list) else []
-                  for entry in sorted(dups, key=lambda x: int(x.get("w") or 0) * int(x.get("h") or 0) if isinstance(x, dict) else 0, reverse=True):
-                      if isinstance(entry, dict):
-                          add_url(urls, seen, entry.get("url"), "duplicate_source", int(entry.get("w") or 0) * int(entry.get("h") or 0))
+                  for item in sorted(previews, key=lambda x: int(x.get("w") or 0) * int(x.get("h") or 0) if isinstance(x, dict) else 0, reverse=True):
+                      if isinstance(item, dict):
+                          add_url(urls, seen, item.get("url"), "preview", int(item.get("w") or 0) * int(item.get("h") or 0))
+                  duplicates = viewer.get("dups") if isinstance(viewer.get("dups"), list) else []
+                  for item in sorted(duplicates, key=lambda x: int(x.get("w") or 0) * int(x.get("h") or 0) if isinstance(x, dict) else 0, reverse=True):
+                      if isinstance(item, dict):
+                          add_url(urls, seen, item.get("url"), "duplicate_source", int(item.get("w") or 0) * int(item.get("h") or 0))
                   thumb = viewer.get("thumb") if isinstance(viewer.get("thumb"), dict) else {}
                   add_url(urls, seen, thumb.get("url"), "yandex_thumb", int(thumb.get("w") or 0) * int(thumb.get("h") or 0))
-                  add_url(urls, seen, entity.get("image"), "yandex_image")
-                  priorities = {"origUrl": 0, "preview": 1, "duplicate_source": 2, "img_url": 3, "yandex_thumb": 4, "yandex_image": 5}
-                  urls.sort(key=lambda x: (priorities.get(x["kind"], 9), -x["area"]))
-                  if urls:
-                      output.append(Result(query, host, int(entity.get("pos") if entity.get("pos") is not None else fallback_pos), str(entity_id), str(entity.get("alt") or ""), title, source_page, domain, int(entity.get("width") or 0), int(entity.get("height") or 0), urls))
+                  priorities = {"origUrl": 0, "preview": 1, "duplicate_source": 2, "img_url": 3, "yandex_thumb": 4}
+                  urls.sort(key=lambda x: (priorities.get(x[1], 9), -x[2]))
+                  combined = " ".join([title, alt, source_page, domain, " ".join(u[0] for u in urls)])
+                  code_present = "wseuk01" in compact(combined)
+                  if not code_present:
+                      continue
+                  text = combined.lower()
+                  score = max(0, 100 - int(entity.get("pos") if entity.get("pos") is not None else fallback_pos)) + 500
+                  if "aqara" in text:
+                      score += 60
+                  for word in ("h1", "single", "одноклавиш", "white", "бел", "no neutral", "без нейтрали"):
+                      if compact(word) in compact(text):
+                          score += 30
+                  for word in ("wseuk02", "wseuk03", "wseuk04", "black", "черн"):
+                      if word in compact(text):
+                          score -= 100
+                  for url, kind, _ in urls:
+                      output.append(Candidate(query, host, int(entity.get("pos") if entity.get("pos") is not None else fallback_pos), title, alt, source_page, domain, url, kind, score))
+              output.sort(key=lambda c: (-c.score, c.result_position, {"origUrl": 0, "preview": 1, "duplicate_source": 2, "img_url": 3, "yandex_thumb": 4}.get(c.url_kind, 9)))
               return output
 
-          def score_result(result: Result, product: dict[str, Any]) -> int:
-              text = visible_text(result)
-              comp = compact(text)
-              code = compact(product["code"])
-              base = compact(product.get("base_code", product["code"]))
-              score = max(0, 90 - min(result.pos, 90))
-              if code and code in comp:
-                  score += 420
-              elif base and base in comp:
-                  score += 240
-              else:
-                  score -= 350
-              if "aqara" in text:
-                  score += 50
-              for word in product.get("positive", []):
-                  if compact(str(word)) and compact(str(word)) in comp:
-                      score += 25
-              for word in product.get("negative", []):
-                  if compact(str(word)) and compact(str(word)) in comp:
-                      score -= 120
-              color = product.get("color")
-              if color == "black":
-                  score += 120 if any(w in text for w in BLACK_WORDS) else -100
-                  if any(w in text for w in WHITE_WORDS):
-                      score -= 170
-              elif color == "white":
-                  score += 45 if any(w in text for w in WHITE_WORDS) else 0
-                  if any(w in text for w in BLACK_WORDS):
-                      score -= 220
-              elif color == "grey":
-                  score += 80 if any(w in text for w in GREY_WORDS) else -30
-                  if any(w in text for w in WHITE_WORDS):
-                      score -= 80
-              if any(w in text for w in BAD_WORDS):
-                  score -= 70
-              if result.width >= 700 and result.height >= 700:
-                  score += 30
-              elif result.width >= 450 and result.height >= 450:
-                  score += 15
-              return score
-
-          def eligible(result: Result, product: dict[str, Any], relaxed: bool = False) -> bool:
-              text = visible_text(result)
-              comp = compact(text)
-              code = compact(product["code"])
-              base = compact(product.get("base_code", product["code"]))
-              has_code = code in comp or base in comp
-              if not has_code and not relaxed:
-                  return False
-              if product.get("color") == "black":
-                  has_black = any(w in text for w in BLACK_WORDS)
-                  if not has_black and code not in comp and not relaxed:
-                      return False
-                  if any(w in text for w in WHITE_WORDS) and not has_black and not relaxed:
-                      return False
-              if product.get("color") == "white" and any(w in text for w in BLACK_WORDS) and not relaxed:
-                  return False
-              return result.score >= (180 if relaxed else 260)
-
-          def wait_for_state(page: Page, query: str) -> tuple[str, str, dict[str, Any]]:
+          def yandex_search(page: Page, query: str) -> tuple[list[Candidate], dict[str, Any]]:
               attempts: list[dict[str, Any]] = []
               for host in ("yandex.ru", "yandex.com", "yandex.kz"):
                   url = f"https://{host}/images/search?" + urllib.parse.urlencode({"text": query, "from": "tabbar"})
                   try:
                       page.goto(url, wait_until="domcontentloaded", timeout=70_000)
                       try:
-                          page.wait_for_function("() => { const e = document.querySelector('[id^=ImagesApp-]'); const s = e && e.getAttribute('data-state'); return !!(s && s.includes('origUrl')); }", timeout=28_000)
+                          page.wait_for_function("() => { const e = document.querySelector('[id^=ImagesApp-]'); return !!(e && e.getAttribute('data-state')); }", timeout=25_000)
                       except PlaywrightTimeoutError:
                           page.wait_for_timeout(2500)
-                      title = page.title()
-                      body = page.locator("body").inner_text(timeout=5000)[:1500]
                       locator = page.locator('[id^="ImagesApp-"]').first
                       raw = locator.get_attribute("data-state", timeout=6000) if locator.count() else None
-                      attempts.append({"host": host, "url": page.url, "title": title, "state_bytes": len(raw or ""), "body_excerpt": body[:300]})
-                      if raw and "origUrl" in raw:
-                          return host, raw, {"attempts": attempts}
+                      attempts.append({"host": host, "title": page.title(), "url": page.url, "state_bytes": len(raw or "")})
+                      if raw:
+                          parsed = results_from_state(raw, query, host)
+                          return parsed, {"query": query, "attempts": attempts, "parsed_candidates": len(parsed)}
                   except Exception as exc:
                       attempts.append({"host": host, "url": url, "error": repr(exc)})
-                  time.sleep(0.8)
-              raise RuntimeError(f"Yandex Images state unavailable for {query!r}: {attempts}")
+                  time.sleep(1.0)
+              return [], {"query": query, "attempts": attempts, "parsed_candidates": 0}
 
-          def extract_search_results(page: Page, product: dict[str, Any], query: str) -> tuple[list[Result], dict[str, Any]]:
-              host, raw, debug = wait_for_state(page, query)
-              results = state_results(raw, query, host)
-              for result in results:
-                  result.score = score_result(result, product)
-              results.sort(key=lambda x: (-x.score, x.pos))
-              debug.update({"host": host, "query": query, "result_count": len(results), "top": [{"pos": r.pos, "score": r.score, "title": r.title, "source": r.source_page, "first_url": r.urls[0]["url"] if r.urls else ""} for r in results[:12]]})
-              return results, debug
+          def session() -> requests.Session:
+              value = requests.Session()
+              value.headers.update({"User-Agent": UA, "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8", "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.7"})
+              return value
 
-          def request_session() -> requests.Session:
-              session = requests.Session()
-              session.headers.update({"User-Agent": UA, "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8", "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.7,en;q=0.6", "Cache-Control": "no-cache"})
-              return session
-
-          def download_bytes(session: requests.Session, context: BrowserContext, url: str, referer: str) -> bytes | None:
-              headers = {"Referer": referer or "https://yandex.ru/images/", "User-Agent": UA}
+          def download(s: requests.Session, context: BrowserContext, candidate: Candidate) -> bytes | None:
+              headers = {"User-Agent": UA, "Referer": candidate.source_page or "https://yandex.ru/images/"}
               try:
-                  response = session.get(url, headers=headers, timeout=30, allow_redirects=True, stream=True)
+                  response = s.get(candidate.url, headers=headers, timeout=30, allow_redirects=True, stream=True)
                   ctype = response.headers.get("content-type", "").lower()
                   if response.status_code == 200 and "text/html" not in ctype and "json" not in ctype:
                       data = bytearray()
-                      for chunk in response.iter_content(64 * 1024):
+                      for chunk in response.iter_content(65536):
                           if chunk:
                               data.extend(chunk)
-                              if len(data) > 28_000_000:
+                              if len(data) > 25_000_000:
                                   return None
-                      if len(data) >= 4500:
+                      if len(data) >= 4000:
                           return bytes(data)
               except Exception:
                   pass
               try:
-                  response = context.request.get(url, headers=headers, timeout=30_000, fail_on_status_code=False)
-                  ctype = response.headers.get("content-type", "").lower()
+                  response = context.request.get(candidate.url, headers=headers, timeout=30_000, fail_on_status_code=False)
                   data = response.body()
-                  if response.ok and len(data) >= 4500 and "text/html" not in ctype and "json" not in ctype and len(data) <= 28_000_000:
+                  ctype = response.headers.get("content-type", "").lower()
+                  if response.ok and 4000 <= len(data) <= 25_000_000 and "text/html" not in ctype and "json" not in ctype:
                       return data
               except Exception:
                   pass
@@ -318,275 +237,133 @@ jobs:
                   with Image.open(io.BytesIO(data)) as source:
                       source.load()
                       image = ImageOps.exif_transpose(source)
-                      if image.width < MIN_SIDE or image.height < MIN_SIDE or image.width * image.height < MIN_AREA:
+                      if image.width < 250 or image.height < 250 or image.width * image.height < 90_000:
                           return None
-                      ratio = max(image.width / max(1, image.height), image.height / max(1, image.width))
-                      if ratio > 4.0:
+                      if max(image.width / max(1, image.height), image.height / max(1, image.width)) > 4:
                           return None
                       if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
                           rgba = image.convert("RGBA")
-                          background = Image.new("RGBA", rgba.size, "white")
-                          background.alpha_composite(rgba)
-                          image = background.convert("RGB")
+                          bg = Image.new("RGBA", rgba.size, "white")
+                          bg.alpha_composite(rgba)
+                          image = bg.convert("RGB")
                       else:
                           image = image.convert("RGB")
-                      if max(image.size) > MAX_LONG_SIDE:
-                          image.thumbnail((MAX_LONG_SIDE, MAX_LONG_SIDE), Image.Resampling.LANCZOS)
-                      stat = ImageStat.Stat(image.resize((128, 128), Image.Resampling.BILINEAR).convert("L"))
-                      if stat.stddev[0] < 3.0:
-                          return None
+                      if max(image.size) > 2000:
+                          image.thumbnail((2000, 2000), Image.Resampling.LANCZOS)
                       return image.copy()
               except Exception:
                   return None
 
           def hash_canvas(image: Image.Image) -> Image.Image:
               canvas = Image.new("RGB", (512, 512), "white")
-              fitted = ImageOps.contain(image.convert("RGB"), (500, 500), Image.Resampling.LANCZOS)
+              fitted = ImageOps.contain(image, (500, 500), Image.Resampling.LANCZOS)
               canvas.paste(fitted, ((512 - fitted.width) // 2, (512 - fitted.height) // 2))
               return canvas
 
-          def hashes(image: Image.Image) -> tuple[str, imagehash.ImageHash, imagehash.ImageHash]:
-              canvas = hash_canvas(image)
-              return hashlib.sha256(canvas.tobytes()).hexdigest(), imagehash.phash(canvas, hash_size=16), imagehash.dhash(canvas, hash_size=16)
-
-          def duplicate_reason(pixel_digest: str, phash_value: imagehash.ImageHash, dhash_value: imagehash.ImageHash, global_hashes: list[tuple[str, imagehash.ImageHash, imagehash.ImageHash]], local_hashes: list[tuple[str, imagehash.ImageHash, imagehash.ImageHash]]) -> str | None:
-              for digest, ph, dh in global_hashes:
-                  if digest == pixel_digest:
-                      return "identical normalized pixels"
-                  if (phash_value - ph) <= 3 and (dhash_value - dh) <= 3:
-                      return "near-identical photo already used"
-              for digest, ph, dh in local_hashes:
-                  if digest == pixel_digest:
-                      return "same photo already selected for SKU"
-                  if (phash_value - ph) <= 14 and (dhash_value - dh) <= 14:
-                      return "second photo too similar to first"
-              return None
-
-          def encode_jpeg(image: Image.Image) -> tuple[bytes, int, int]:
-              work = image.convert("RGB")
-              if max(work.size) > MAX_LONG_SIDE:
-                  work.thumbnail((MAX_LONG_SIDE, MAX_LONG_SIDE), Image.Resampling.LANCZOS)
-              qualities = (93, 90, 87, 84, 81, 78, 74, 70, 66, 62, 58, 54, 50, 46, 42)
-              while True:
-                  for quality in qualities:
+          def encode(image: Image.Image) -> tuple[bytes, int, int]:
+              work = image.copy().convert("RGB")
+              for resize_round in range(8):
+                  for quality in (93, 90, 87, 84, 80, 76, 72, 68, 62, 56, 50, 44):
                       buffer = io.BytesIO()
                       work.save(buffer, "JPEG", quality=quality, optimize=True, progressive=True, subsampling=0 if quality >= 87 else 2, exif=b"")
-                      payload = buffer.getvalue()
-                      if len(payload) <= TARGET_BYTES:
-                          return payload, work.width, work.height
-                  if max(work.size) <= 560:
-                      break
+                      if len(buffer.getvalue()) <= TARGET_BYTES:
+                          return buffer.getvalue(), work.width, work.height
                   work = work.resize((max(260, round(work.width * 0.84)), max(260, round(work.height * 0.84))), Image.Resampling.LANCZOS)
-              buffer = io.BytesIO()
-              work.save(buffer, "JPEG", quality=38, optimize=True, progressive=True)
-              payload = buffer.getvalue()
-              if len(payload) >= MAX_BYTES:
-                  raise RuntimeError("Could not compress image below 1,000,000 bytes")
-              return payload, work.width, work.height
+              raise RuntimeError("compression failed")
 
-          def choose_for_product(page: Page, context: BrowserContext, session: requests.Session, product: dict[str, Any], global_hashes: list[tuple[str, imagehash.ImageHash, imagehash.ImageHash]], search_log: list[dict[str, Any]]) -> list[Saved]:
-              sku = product["sku"]
-              folder = ROOT / sku
-              folder.mkdir(parents=True, exist_ok=True)
-              chosen: list[Saved] = []
-              local_hashes: list[tuple[str, imagehash.ImageHash, imagehash.ImageHash]] = []
-              attempted_results: set[tuple[str, str]] = set()
-              candidate_pool: list[Result] = []
-              pool_keys: set[tuple[str, str]] = set()
-              rejection_log: list[dict[str, Any]] = []
-              for query_index, query in enumerate(product["queries"]):
-                  try:
-                      new_results, debug = extract_search_results(page, product, query)
-                      search_log.append(debug)
-                  except Exception as exc:
-                      search_log.append({"query": query, "error": repr(exc)})
-                      continue
-                  for result in new_results:
-                      key = (result.source_page, result.urls[0]["url"] if result.urls else result.result_id)
-                      if key not in pool_keys:
-                          pool_keys.add(key)
-                          candidate_pool.append(result)
-                  candidate_pool.sort(key=lambda x: (-x.score, x.pos))
-                  passes = (False, True) if query_index == len(product["queries"]) - 1 else (False,)
-                  for relaxed in passes:
-                      for result in candidate_pool:
-                          if len(chosen) >= 2:
-                              break
-                          result_key = (result.host, result.result_id)
-                          if result_key in attempted_results or not eligible(result, product, relaxed=relaxed):
-                              continue
-                          attempted_results.add(result_key)
-                          accepted = False
-                          for url_info in result.urls:
-                              url = url_info["url"]
-                              data = download_bytes(session, context, url, result.source_page)
-                              if data is None:
-                                  continue
-                              image = open_image(data)
-                              if image is None:
-                                  continue
-                              pixel_digest, ph, dh = hashes(image)
-                              reason = duplicate_reason(pixel_digest, ph, dh, global_hashes, local_hashes)
-                              if reason:
-                                  rejection_log.append({"result_pos": result.pos, "title": result.title, "url": url, "reason": reason})
-                                  continue
-                              try:
-                                  payload, width, height = encode_jpeg(image)
-                              except Exception:
-                                  continue
-                              if len(payload) >= MAX_BYTES:
-                                  continue
-                              number = len(chosen) + 1
-                              filename = f"{sku}_{number}.jpg"
-                              output_path = folder / filename
-                              output_path.write_bytes(payload)
-                              saved = Saved(sku, f"{sku}/{filename}", result.query, result.host, result.pos, result.title or result.alt, result.source_page, result.domain, url, url_info["kind"], width, height, len(payload), hashlib.sha256(payload).hexdigest(), str(ph), str(dh), result.score)
-                              chosen.append(saved)
-                              local_hashes.append((pixel_digest, ph, dh))
-                              global_hashes.append((pixel_digest, ph, dh))
-                              print(f"  saved {filename}: {width}x{height}, {len(payload)} bytes, pos={result.pos}, score={result.score}, {result.domain}", flush=True)
-                              accepted = True
-                              break
-                          if not accepted:
-                              rejection_log.append({"result_pos": result.pos, "title": result.title, "reason": "all URLs unavailable, invalid, or duplicate"})
-                      if len(chosen) >= 2:
-                          break
-                  if len(chosen) >= 2:
-                      break
-              search_log.append({"sku": sku, "chosen": len(chosen), "candidate_pool": len(candidate_pool), "rejections": rejection_log[-40:]})
-              return chosen
-
-          def make_contact_sheet(saved: list[Saved]) -> Path:
-              tile_w, tile_h, cols = 300, 290, 4
+          def make_sheet(saved: list[Saved]) -> None:
+              tile_w, tile_h, cols = 360, 350, 3
               rows = (len(saved) + cols - 1) // cols
-              sheet = Image.new("RGB", (cols * tile_w, rows * tile_h), "white")
+              sheet = Image.new("RGB", (tile_w * cols, tile_h * rows), "white")
               draw = ImageDraw.Draw(sheet)
               try:
-                  font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 15)
+                  font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 14)
               except Exception:
                   font = ImageFont.load_default()
-              for index, record in enumerate(saved):
-                  image = Image.open(ROOT / record.filename).convert("RGB")
-                  image.thumbnail((tile_w - 16, 230), Image.Resampling.LANCZOS)
-                  x0 = (index % cols) * tile_w
-                  y0 = (index // cols) * tile_h
-                  sheet.paste(image, (x0 + (tile_w - image.width) // 2, y0 + 6 + (230 - image.height) // 2))
-                  draw.text((x0 + 8, y0 + 243), Path(record.filename).name, fill="black", font=font)
-                  draw.text((x0 + 8, y0 + 265), record.source_domain[:36], fill="black", font=font)
-              path = META / "Aqara_Product_Images_contact_sheet.jpg"
-              for quality in (88, 84, 80, 76, 72, 68):
-                  buffer = io.BytesIO()
-                  sheet.save(buffer, "JPEG", quality=quality, optimize=True, progressive=True)
-                  if len(buffer.getvalue()) < 1_000_000:
-                      path.write_bytes(buffer.getvalue())
-                      return path
-              sheet.thumbnail((1000, 2600), Image.Resampling.LANCZOS)
-              sheet.save(path, "JPEG", quality=70, optimize=True, progressive=True)
-              return path
+              for idx, row in enumerate(saved):
+                  image = Image.open(OUT / row.filename).convert("RGB")
+                  image.thumbnail((tile_w - 20, 260), Image.Resampling.LANCZOS)
+                  x0, y0 = (idx % cols) * tile_w, (idx // cols) * tile_h
+                  sheet.paste(image, (x0 + (tile_w - image.width) // 2, y0 + 5 + (260 - image.height) // 2))
+                  draw.text((x0 + 8, y0 + 274), row.filename, fill="black", font=font)
+                  draw.text((x0 + 8, y0 + 296), f"pos {row.result_position} | {row.source_domain[:35]}", fill="black", font=font)
+                  draw.text((x0 + 8, y0 + 318), row.title[:44], fill="black", font=font)
+              sheet.save(OUT / "contact_sheet.jpg", "JPEG", quality=86, optimize=True, progressive=True)
 
-          def validate(saved: list[Saved]) -> list[str]:
-              errors: list[str] = []
-              by_sku: dict[str, list[Saved]] = {}
-              for item in saved:
-                  by_sku.setdefault(item.sku, []).append(item)
-              for product in PRODUCTS:
-                  sku = product["sku"]
-                  records = by_sku.get(sku, [])
-                  expected_names = {f"{sku}_1.jpg", f"{sku}_2.jpg"}
-                  actual_names = {Path(r.filename).name for r in records}
-                  if len(records) != 2:
-                      errors.append(f"{sku}: expected 2 images, found {len(records)}")
-                  if actual_names != expected_names:
-                      errors.append(f"{sku}: incorrect filenames {sorted(actual_names)}")
-                  folder_files = {p.name for p in (ROOT / sku).glob("*.jpg")}
-                  if folder_files != expected_names:
-                      errors.append(f"{sku}: folder contents {sorted(folder_files)}")
-              for item in saved:
-                  path = ROOT / item.filename
-                  if not path.exists():
-                      errors.append(f"missing file {item.filename}")
-                      continue
-                  if path.stat().st_size >= MAX_BYTES:
-                      errors.append(f"{item.filename}: {path.stat().st_size} bytes")
-                  try:
-                      with Image.open(path) as image:
-                          if image.format != "JPEG":
-                              errors.append(f"{item.filename}: not JPEG")
-                          image.verify()
-                  except Exception as exc:
-                      errors.append(f"{item.filename}: invalid JPEG: {exc}")
-              hashes_out = [x.sha256 for x in saved]
-              if len(hashes_out) != len(set(hashes_out)):
-                  errors.append("exact duplicate output files detected")
-              if len(saved) != len(PRODUCTS) * 2:
-                  errors.append(f"expected 40 images total, found {len(saved)}")
-              return errors
+          def main() -> int:
+              logs: list[dict[str, Any]] = []
+              pool: list[Candidate] = []
+              seen_candidate_keys: set[tuple[str, str]] = set()
+              with sync_playwright() as p:
+                  browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled", "--no-sandbox"])
+                  context = browser.new_context(locale="ru-RU", user_agent=UA, viewport={"width": 1440, "height": 1000}, extra_http_headers={"Accept-Language": "ru-RU,ru;q=0.9,en;q=0.7"})
+                  page = context.new_page()
+                  for query in QUERIES:
+                      candidates, log = yandex_search(page, query)
+                      logs.append(log)
+                      for item in candidates:
+                          key = (item.source_page, item.url)
+                          if key not in seen_candidate_keys:
+                              seen_candidate_keys.add(key)
+                              pool.append(item)
+                      time.sleep(1.0)
+                  pool.sort(key=lambda c: (-c.score, c.result_position, 0 if c.url_kind == "origUrl" else 1))
+                  s = session()
+                  saved: list[Saved] = []
+                  used_results: set[tuple[str, int, str]] = set()
+                  hashes: list[tuple[str, imagehash.ImageHash, imagehash.ImageHash]] = []
+                  for candidate in pool:
+                      if len(saved) >= 15:
+                          break
+                      result_key = (candidate.host, candidate.result_position, candidate.source_page)
+                      if result_key in used_results:
+                          continue
+                      data = download(s, context, candidate)
+                      if data is None:
+                          continue
+                      image = open_image(data)
+                      if image is None:
+                          continue
+                      canvas = hash_canvas(image)
+                      digest = hashlib.sha256(canvas.tobytes()).hexdigest()
+                      ph = imagehash.phash(canvas, hash_size=16)
+                      dh = imagehash.dhash(canvas, hash_size=16)
+                      if any(digest == old_digest or ((ph - old_ph) <= 5 and (dh - old_dh) <= 5) for old_digest, old_ph, old_dh in hashes):
+                          continue
+                      payload, width, height = encode(image)
+                      if len(payload) >= MAX_BYTES:
+                          continue
+                      number = len(saved) + 1
+                      filename = f"candidate_{number:02d}.jpg"
+                      (OUT / filename).write_bytes(payload)
+                      saved.append(Saved(number, filename, candidate.query, candidate.host, candidate.result_position, candidate.title, candidate.alt, candidate.source_page, candidate.source_domain, candidate.url, candidate.url_kind, candidate.score, width, height, len(payload), hashlib.sha256(payload).hexdigest(), str(ph), str(dh)))
+                      hashes.append((digest, ph, dh))
+                      used_results.add(result_key)
+                      print(f"saved {filename}: pos={candidate.result_position} score={candidate.score} domain={candidate.source_domain} {width}x{height} {len(payload)}B", flush=True)
+                  browser.close()
 
-          def write_metadata(saved: list[Saved], search_log: dict[str, Any], errors: list[str]) -> None:
-              META.mkdir(parents=True, exist_ok=True)
+              if saved:
+                  make_sheet(saved)
               fields = list(Saved.__dataclass_fields__.keys())
-              with (META / "_sources.csv").open("w", newline="", encoding="utf-8-sig") as handle:
+              with (OUT / "sources.csv").open("w", newline="", encoding="utf-8-sig") as handle:
                   writer = csv.DictWriter(handle, fieldnames=fields)
                   writer.writeheader()
                   for row in saved:
                       writer.writerow(asdict(row))
-              report = {"requested_skus": len(PRODUCTS), "requested_images": len(PRODUCTS) * 2, "saved_images": len(saved), "all_images_from_yandex_search": all(x.yandex_host.startswith("yandex.") for x in saved), "all_files_are_jpeg_under_1_000_000_bytes": all(x.bytes < MAX_BYTES for x in saved), "exact_duplicate_outputs": len(saved) - len({x.sha256 for x in saved}), "errors": errors, "files": [asdict(x) for x in saved], "search_log": search_log}
-              (META / "_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-              (META / "_validation.txt").write_text("OK\n" if not errors else "\n".join(errors) + "\n", encoding="utf-8")
-
-          def build_zip() -> Path:
-              DELIVERY.mkdir(parents=True, exist_ok=True)
-              zip_path = DELIVERY / "Aqara_Product_Images_Yandex.zip"
-              with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=8) as archive:
-                  for path in sorted(ROOT.rglob("*")):
-                      if path.is_file():
-                          archive.write(path, (Path(ROOT.name) / path.relative_to(ROOT)).as_posix())
-              return zip_path
-
-          def main() -> int:
-              for path in (ROOT, META, DELIVERY):
-                  shutil.rmtree(path, ignore_errors=True)
-                  path.mkdir(parents=True, exist_ok=True)
-              session = request_session()
-              saved: list[Saved] = []
-              global_hashes: list[tuple[str, imagehash.ImageHash, imagehash.ImageHash]] = []
-              full_search_log: dict[str, Any] = {}
-              with sync_playwright() as playwright:
-                  browser = playwright.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled", "--no-sandbox"])
-                  context = browser.new_context(locale="ru-RU", user_agent=UA, viewport={"width": 1440, "height": 1000}, extra_http_headers={"Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.7,en;q=0.6"})
-                  page = context.new_page()
-                  for index, product in enumerate(PRODUCTS, 1):
-                      print(f"[{index:02d}/{len(PRODUCTS)}] {product['sku']}", flush=True)
-                      logs: list[dict[str, Any]] = []
-                      try:
-                          saved.extend(choose_for_product(page, context, session, product, global_hashes, logs))
-                      except Exception as exc:
-                          logs.append({"fatal": repr(exc)})
-                          print(f"  ERROR: {exc!r}", flush=True)
-                      full_search_log[product["sku"]] = logs
-                      time.sleep(1.0 + random.random() * 0.6)
-                  browser.close()
-              errors = validate(saved)
-              if saved:
-                  make_contact_sheet(saved)
-              write_metadata(saved, full_search_log, errors)
-              zip_path = build_zip()
-              summary = {"zip": str(zip_path), "zip_bytes": zip_path.stat().st_size, "saved_images": len(saved), "all_under_1mb": all(x.bytes < MAX_BYTES for x in saved), "exact_duplicates": len(saved) - len({x.sha256 for x in saved}), "errors": errors}
-              print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
-              return 0 if not errors else 1
+              report = {"query_count": len(QUERIES), "candidate_pool": len(pool), "saved_candidates": len(saved), "search_logs": logs, "files": [asdict(x) for x in saved]}
+              (OUT / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+              print(json.dumps({"candidate_pool": len(pool), "saved_candidates": len(saved)}, ensure_ascii=False))
+              return 0 if len(saved) >= 2 else 1
 
           if __name__ == "__main__":
               raise SystemExit(main())
           PY
-          python /tmp/collect.py
-      - name: Upload delivery, preview, and audit data
+          python /tmp/gather.py
+      - name: Upload candidates
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: aqara-yandex-images-final
-          path: |
-            deliverable
-            metadata
-            Aqara_Product_Images_Yandex
+          name: ws-euk01-yandex-candidates
+          path: ws-euk01-candidates
           if-no-files-found: error
           retention-days: 7
